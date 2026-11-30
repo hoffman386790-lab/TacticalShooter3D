@@ -3,6 +3,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 #include <chrono>
 #include <atomic>
@@ -19,14 +20,28 @@ static Mat4 multiply(const Mat4& a, const Mat4& b) {
     Mat4 r{};
     for(int c=0;c g_running{false};
 static int g_w = 1280, g_h = 720;
-static float g_playerX = 0.0f, g_playerZ = 6.0f, g_yaw = 0.0f, g_pitch = 0.12f;
-static bool g_inCover = false, g_firing = false, g_reloading = false;
-static float g_reloadTimer = 0.0f, g_fireCooldown = 0.0f;
+static float g_playerX = 0.0f, g_playerZ = 6.5f, g_yaw = 0.0f, g_pitch = 0.08f;
+static bool g_inCover = false, g_firing = false, g_reloading = false, g_activeBoost = false;
+static float g_reloadTimer = 0.0f, g_fireCooldown = 0.0f, g_recoil = 0.0f, g_muzzle = 0.0f;
 static int g_ammo = 30, g_movePtr = -1, g_lookPtr = -1;
 static float g_moveStartX = 0, g_moveStartY = 0, g_moveDX = 0, g_moveDY = 0;
 static float g_lastLookX = 0, g_lastLookY = 0;
+
 struct Bullet { float x, y, z, vx, vy, vz, life; };
+struct Spark { float x, y, z, vx, vy, vz, life; };
+struct Enemy { float x, z, hp, dir; };
 static std::vector<Bullet> g_bullets;
+static std::vector<Spark> g_sparks;
+static std::vector<Enemy> g_enemies = {{-4.5f, -5.0f, 100.0f, 1.0f}, {4.5f, -7.0f, 100.0f, -1.0f}, {0.0f, -12.0f, 120.0f, 1.0f}};
+
+static void spawnSparks(float x, float y, float z, int count) {
+    for (int i = 0; i < count; i++) {
+        float vx = ((rand() % 100) / 50.0f - 1.0f) * 6.5f;
+        float vy = ((rand() % 100) / 100.0f) * 5.5f + 1.5f;
+        float vz = ((rand() % 100) / 50.0f - 1.0f) * 6.5f;
+        g_sparks.push_back({x, y, z, vx, vy, vz, 0.35f});
+    }
+}
 
 static GLuint compileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -34,7 +49,6 @@ static GLuint compileShader(GLenum type, const char* src) {
     glCompileShader(s);
     return s;
 }
-
 static void renderLoop() {
     EGLDisplay disp = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(disp, nullptr, nullptr);
@@ -42,7 +56,7 @@ static void renderLoop() {
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-        EGL_DEPTH_SIZE, 24, EGL_NONE
+        EGL_DEPTH_SIZE, 24, EGL_SAMPLE_BUFFERS, 1, EGL_SAMPLES, 4, EGL_NONE
     };
     EGLConfig cfg; EGLint nCfg;
     eglChooseConfig(disp, attribs, &cfg, 1, &nCfg);
@@ -85,7 +99,9 @@ static void renderLoop() {
     GLint uModel = glGetUniformLocation(prog, "uModel");
     GLint uBaseColor = glGetUniformLocation(prog, "uBaseColor");
     GLint uLightDir = glGetUniformLocation(prog, "uLightDir");
+    GLint uCamPos = glGetUniformLocation(prog, "uCamPos");
     GLint uTime = glGetUniformLocation(prog, "uTime");
+    GLint uMuzzleGlow = glGetUniformLocation(prog, "uMuzzleGlow");
     GLint uMat = glGetUniformLocation(prog, "uMaterialType");
 
     auto t0 = std::chrono::steady_clock::now();
@@ -100,41 +116,57 @@ static void renderLoop() {
 
         glViewport(0, 0, g_w, g_h);
         glEnable(GL_DEPTH_TEST);
-        glClearColor(0.09f, 0.11f, 0.14f, 1.0f);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glClearColor(0.08f, 0.10f, 0.13f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         float fwdX = -sinf(g_yaw), fwdZ = -cosf(g_yaw);
         float rightX = cosf(g_yaw), rightZ = -sinf(g_yaw);
-        float speed = g_inCover ? 2.5f : 6.0f;
-        g_playerX += (fwdX * (-g_moveDY) + rightX * g_moveDX) * speed * dt;
-        g_playerZ += (fwdZ * (-g_moveDY) + rightZ * g_moveDX) * speed * dt;
+        float speed = g_inCover ? 2.8f : 6.4f;
+        float nextX = g_playerX + (fwdX * (-g_moveDY) + rightX * g_moveDX) * speed * dt;
+        float nextZ = g_playerZ + (fwdZ * (-g_moveDY) + rightZ * g_moveDX) * speed * dt;
+
+        // Colision fisica con bordes de arena y muro central de cobertura
+        if (nextX > -18.0f && nextX < 18.0f) g_playerX = nextX;
+        if (nextZ > -18.0f && nextZ < 18.0f) {
+            bool hitWall = (fabsf(g_playerX) < 2.6f && fabsf(nextZ - 2.0f) < 0.75f);
+            if (!hitWall) g_playerZ = nextZ;
+        }
 
         if (g_reloading) {
             g_reloadTimer += dt;
-            if (g_reloadTimer >= 1.5f) { g_reloading = false; g_ammo = 30; }
+            if (g_reloadTimer >= 1.5f) { g_reloading = false; g_activeBoost = false; g_ammo = 30; }
         }
 
+        g_recoil = fmaxf(0.0f, g_recoil - dt * 5.0f);
+        g_muzzle = fmaxf(0.0f, g_muzzle - dt * 14.0f);
         if (g_fireCooldown > 0) g_fireCooldown -= dt;
+
         if (g_firing && !g_reloading && g_ammo > 0 && g_fireCooldown <= 0) {
-            g_fireCooldown = 0.11f;
+            g_fireCooldown = g_activeBoost ? 0.08f : 0.11f;
             g_ammo--;
-            float h = g_inCover ? 0.9f : 1.4f;
-            g_bullets.push_back({g_playerX + rightX*0.35f, h, g_playerZ + rightZ*0.35f,
-                                 fwdX*45.0f, -sinf(g_pitch)*45.0f, fwdZ*45.0f, 1.2f});
+            g_recoil = 1.0f;
+            g_muzzle = 1.0f;
+            float h = g_inCover ? 1.15f : 1.45f;
+            g_bullets.push_back({g_playerX + rightX*0.38f + fwdX*0.7f, h, g_playerZ + rightZ*0.38f + fwdZ*0.7f,
+                                 fwdX*55.0f, -sinf(g_pitch)*55.0f, fwdZ*55.0f, 1.0f});
             if (g_ammo == 0) { g_reloading = true; g_reloadTimer = 0.0f; }
         }
 
-        float camDist = g_firing ? 2.1f : 3.2f;
-        float camHeight = g_inCover ? 1.25f : 1.75f;
+        // Camara al hombro con sacudida dinamica al disparar
+        float shake = g_recoil * 0.04f;
+        float camDist = g_firing ? 2.15f : 3.25f;
+        float camHeight = g_inCover ? 1.30f : 1.78f;
         Vec3 camEye{
-            g_playerX - fwdX * camDist + rightX * 0.65f,
-            camHeight + sinf(g_pitch) * 1.5f,
-            g_playerZ - fwdZ * camDist + rightZ * 0.65f
+            g_playerX - fwdX * camDist + rightX * 0.68f + shake,
+            camHeight + sinf(g_pitch) * 1.5f + shake,
+            g_playerZ - fwdZ * camDist + rightZ * 0.68f
         };
         Vec3 camTarget{
-            g_playerX + fwdX * 6.0f + rightX * 0.45f,
-            camHeight - 0.2f - sinf(g_pitch) * 3.0f,
-            g_playerZ + fwdZ * 6.0f + rightZ * 0.45f
+            g_playerX + fwdX * 7.0f + rightX * 0.45f,
+            camHeight - 0.15f - sinf(g_pitch) * 3.2f,
+            g_playerZ + fwdZ * 7.0f + rightZ * 0.45f
         };
         Mat4 proj = perspective(1.05f, (float)g_w / (float)g_h, 0.1f, 120.0f);
         Mat4 view = lookAt(camEye, camTarget, {0,1,0});
@@ -142,8 +174,10 @@ static void renderLoop() {
 
         glUseProgram(prog);
         glBindVertexArray(vao);
-        glUniform3f(uLightDir, 0.4f, 0.85f, 0.35f);
+        glUniform3f(uLightDir, 0.45f, 0.85f, 0.35f);
+        glUniform3f(uCamPos, camEye.x, camEye.y, camEye.z);
         glUniform1f(uTime, elapsed);
+        glUniform1f(uMuzzleGlow, g_muzzle);
 
         auto drawBox = [&](Mat4 model, float r, float g, float b, int matType) {
             Mat4 mvp = multiply(vp, model);
@@ -154,96 +188,49 @@ static void renderLoop() {
             glDrawArrays(GL_TRIANGLES, 0, 36);
         };
 
-        drawBox(multiply(translate(0, -0.25f, 0), scale(40.0f, 0.5f, 40.0f)), 0.22f, 0.23f, 0.25f, 0);
-        drawBox(multiply(translate(0.0f, 0.55f, 2.0f), scale(4.5f, 1.1f, 0.6f)), 0.35f, 0.34f, 0.32f, 0);
-        drawBox(multiply(translate(-5.0f, 0.55f, -3.0f), scale(4.0f, 1.1f, 0.6f)), 0.35f, 0.34f, 0.32f, 0);
-        drawBox(multiply(translate(5.0f, 0.55f, -3.0f), scale(4.0f, 1.1f, 0.6f)), 0.35f, 0.34f, 0.32f, 0);
-        drawBox(multiply(translate(0.0f, 1.2f, -10.0f), scale(6.0f, 2.4f, 1.0f)), 0.30f, 0.28f, 0.27f, 0);
+        // Suelo y muros de concreto procedural estilo Gears 3
+        drawBox(multiply(translate(0, -0.25f, 0), scale(40.0f, 0.5f, 40.0f)), 0.24f, 0.25f, 0.28f, 0);
+        drawBox(multiply(translate(0.0f, 0.55f, 2.0f), scale(4.8f, 1.1f, 0.65f)), 0.38f, 0.36f, 0.34f, 0);
+        drawBox(multiply(translate(-5.5f, 0.55f, -3.0f), scale(4.2f, 1.1f, 0.65f)), 0.38f, 0.36f, 0.34f, 0);
+        drawBox(multiply(translate(5.5f, 0.55f, -3.0f), scale(4.2f, 1.1f, 0.65f)), 0.38f, 0.36f, 0.34f, 0);
+        drawBox(multiply(translate(0.0f, 1.3f, -11.0f), scale(7.0f, 2.6f, 1.0f)), 0.32f, 0.30f, 0.29f, 0);
 
-        float bodyH = g_inCover ? 1.05f : 1.75f;
+        // Personaje con armadura luminosa
+        float bodyH = g_inCover ? 1.05f : 1.78f;
         Mat4 pBase = multiply(translate(g_playerX, bodyH * 0.5f, g_playerZ), rotateY(g_yaw));
-        drawBox(multiply(pBase, scale(0.75f, bodyH, 0.45f)), 0.18f, 0.24f, 0.32f, 1);
+        drawBox(multiply(pBase, scale(0.78f, bodyH, 0.46f)), 0.18f, 0.25f, 0.34f, 1);
 
-        Mat4 gunBase = multiply(translate(g_playerX + rightX*0.42f, bodyH*0.72f, g_playerZ + rightZ*0.42f), rotateY(g_yaw));
-        drawBox(multiply(gunBase, scale(0.14f, 0.22f, 0.95f)), 0.1f, 0.6f, 1.0f, 2);
+        // Rifle con retroceso fisico y SKIN LIQUIDA ANIMADA (matType=2)
+        float kick = g_recoil * 0.14f;
+        Mat4 gunBase = multiply(translate(g_playerX + rightX*0.42f - fwdX*kick, bodyH*0.74f, g_playerZ + rightZ*0.42f - fwdZ*kick), rotateY(g_yaw));
+        drawBox(multiply(gunBase, scale(0.15f, 0.23f, 0.98f)), 0.1f, 0.6f, 1.0f, 2);
 
+        // Destello de canon al disparar
+        if (g_muzzle > 0.1f) {
+            Mat4 flashPos = multiply(translate(g_playerX + rightX*0.42f + fwdX*0.62f, bodyH*0.74f, g_playerZ + rightZ*0.42f + fwdZ*0.62f), rotateY(g_yaw));
+            drawBox(multiply(flashPos, scale(0.28f*g_muzzle, 0.28f*g_muzzle, 0.35f)), 1.0f, 0.72f, 0.22f, 4);
+        }
+
+        // Enemigos patrullando con barra de vida flotante
+        for (auto& e : g_enemies) {
+            if (e.hp <= 0.0f) continue;
+            e.x += e.dir * 2.2f * dt;
+            if (e.x > 7.5f || e.x < -7.5f) e.dir = -e.dir;
+            drawBox(multiply(translate(e.x, 0.9f, e.z), scale(0.82f, 1.8f, 0.5f)), 0.42f, 0.14f, 0.14f, 1);
+            drawBox(multiply(translate(e.x, 2.05f, e.z), scale((e.hp / 100.0f) * 0.9f, 0.10f, 0.08f)), 0.95f, 0.22f, 0.20f, 4);
+        }
+
+        // Balas, colision con muros/enemigos y generacion de chispas
         for (size_t i = 0; i < g_bullets.size(); ) {
             g_bullets[i].x += g_bullets[i].vx * dt;
             g_bullets[i].y += g_bullets[i].vy * dt;
             g_bullets[i].z += g_bullets[i].vz * dt;
             g_bullets[i].life -= dt;
-            if (g_bullets[i].life <= 0) {
-                            g_bullets.erase(g_bullets.begin() + i);
-            } else {
-                drawBox(multiply(translate(g_bullets[i].x, g_bullets[i].y, g_bullets[i].z), scale(0.08f, 0.08f, 0.45f)),
-                        1.0f, 0.85f, 0.2f, 3);
-                i++;
+            bool hit = false;
+
+            if (g_bullets[i].y <= 0.0f || (fabsf(g_bullets[i].x) < 2.4f && fabsf(g_bullets[i].z - 2.0f) < 0.4f && g_bullets[i].y < 1.1f)) {
+                spawnSparks(g_bullets[i].x, fmaxf(0.05f, g_bullets[i].y), g_bullets[i].z, 8);
+                hit = true;
             }
-        }
-
-        glDisable(GL_DEPTH_TEST);
-        vp = identity();
-        drawBox(scale(0.015f, 0.025f, 0.01f), 1.0f, 1.0f, 1.0f, 3);
-        drawBox(multiply(translate(0.78f, -0.68f, 0.0f), scale(0.22f, 0.28f, 0.01f)), 0.9f, 0.25f, 0.2f, 3);
-        drawBox(multiply(translate(0.78f, -0.25f, 0.0f), scale(0.18f, 0.20f, 0.01f)), 0.2f, 0.65f, 0.9f, 3);
-        drawBox(multiply(translate(0.54f, -0.55f, 0.0f), scale(0.16f, 0.18f, 0.01f)), 0.95f, 0.75f, 0.15f, 3);
-        if (g_reloading) {
-            float progR = (g_reloadTimer / 1.5f) * 0.5f - 0.25f;
-            drawBox(multiply(translate(0.0f, 0.35f, 0.0f), scale(0.5f, 0.04f, 0.01f)), 0.2f, 0.2f, 0.2f, 3);
-            drawBox(multiply(translate(0.06f, 0.35f, 0.0f), scale(0.08f, 0.045f, 0.01f)), 1.0f, 1.0f, 1.0f, 3);
-            drawBox(multiply(translate(progR, 0.35f, 0.0f), scale(0.015f, 0.06f, 0.01f)), 0.1f, 1.0f, 0.4f, 3);
-        }
-
-        eglSwapBuffers(disp, surf);
-    }
-    eglDestroySurface(disp, surf);
-    eglDestroyContext(disp, ctx);
-    eglTerminate(disp);
-}
-
-extern "C" {
-JNIEXPORT void JNICALL Java_com_hoffman_tactical3d_MainActivity_nativeOnSurfaceCreated(JNIEnv* env, jclass, jobject surface) {
-    g_win = ANativeWindow_fromSurface(env, surface);
-    g_running = true;
-    std::thread(renderLoop).detach();
-}
-JNIEXPORT void JNICALL Java_com_hoffman_tactical3d_MainActivity_nativeOnSurfaceChanged(JNIEnv*, jclass, jint w, jint h) {
-    g_w = w; g_h = h;
-}
-JNIEXPORT void JNICALL Java_com_hoffman_tactical3d_MainActivity_nativeOnSurfaceDestroyed(JNIEnv*, jclass) {
-    g_running = false;
-    if (g_win) { ANativeWindow_release(g_win); g_win = nullptr; }
-}
-JNIEXPORT void JNICALL Java_com_hoffman_tactical3d_MainActivity_nativeOnTouch(JNIEnv*, jclass, jint action, jint id, jfloat x, jfloat y, jint w, jint h) {
-    float nx = (x / (float)w) * 2.0f - 1.0f;
-    float ny = 1.0f - (y / (float)h) * 2.0f;
-    if (action == 0 || action == 5) {
-        if (nx > 0.65f && ny < -0.50f) { g_firing = true; return; }
-        if (nx > 0.65f && ny >= -0.40f && ny < -0.10f) { g_inCover = !g_inCover; return; }
-        if (nx > 0.42f && nx <= 0.65f && ny < -0.42f) {
-            if (g_reloading) {
-                if (g_reloadTimer >= 0.75f && g_reloadTimer <= 1.05f) { g_reloading = false; g_ammo = 30; }
-            } else if (g_ammo < 30) { g_reloading = true; g_reloadTimer = 0.0f; }
-            return;
-        }
-        if (nx < 0.0f && g_movePtr == -1) {
-            g_movePtr = id; g_moveStartX = x; g_moveStartY = y;
-        } else if (nx >= 0.0f && g_lookPtr == -1) {
-            g_lookPtr = id; g_lastLookX = x; g_lastLookY = y;
-        }
-    } else if (action == 2) {
-        if (id == g_movePtr) {
-            g_moveDX = fmaxf(-1.0f, fminf(1.0f, (x - g_moveStartX) / 140.0f));
-            g_moveDY = fmaxf(-1.0f, fminf(1.0f, (y - g_moveStartY) / 140.0f));
-        } else if (id == g_lookPtr) {
-            g_yaw -= (x - g_lastLookX) * 0.0045f;
-            g_pitch = fmaxf(-0.5f, fminf(0.6f, g_pitch + (y - g_lastLookY) * 0.0035f));
-            g_lastLookX = x; g_lastLookY = y;
-        }
-    } else if (action == 1 || action == 6 || action == 3) {
-        if (id == g_movePtr) { g_movePtr = -1; g_moveDX = 0; g_moveDY = 0; }
-        if (id == g_lookPtr) { g_lookPtr = -1; }
-        if (nx > 0.60f) g_firing = false;
-    }
-}
-}
+            for (auto& e : g_enemies) {
+                if (!hit && e.hp > 0.0f && fabsf(g_bullets[i].x - e.x) < 0.55f && fabsf(g_bullets[i].z - e.z) < 0.55f && g_bullets[i].y < 1.85f) {
