@@ -195,10 +195,24 @@ static void renderLoop() {
         drawBox(multiply(translate(5.5f, 0.55f, -3.0f), scale(4.2f, 1.1f, 0.65f)), 0.38f, 0.36f, 0.34f, 0);
         drawBox(multiply(translate(0.0f, 1.3f, -11.0f), scale(7.0f, 2.6f, 1.0f)), 0.32f, 0.30f, 0.29f, 0);
 
-        // Personaje con armadura luminosa
+        // Soldado articulado estilo Gears (casco con visor, hombreras blindadas y piernas animadas)
         float bodyH = g_inCover ? 1.05f : 1.78f;
-        Mat4 pBase = multiply(translate(g_playerX, bodyH * 0.5f, g_playerZ), rotateY(g_yaw));
-        drawBox(multiply(pBase, scale(0.78f, bodyH, 0.46f)), 0.18f, 0.25f, 0.34f, 1);
+        float moving = sqrtf(g_moveDX*g_moveDX + g_moveDY*g_moveDY);
+        float swing = (moving > 0.05f && !g_inCover) ? sinf(elapsed * 11.0f) * 0.28f : 0.0f;
+        Mat4 pRoot = multiply(translate(g_playerX, 0.0f, g_playerZ), rotateY(g_yaw));
+        float legH = g_inCover ? 0.38f : 0.72f;
+        float torsoY = legH + (g_inCover ? 0.32f : 0.44f);
+        // Piernas animadas al caminar/correr
+        drawBox(multiply(pRoot, multiply(translate(-0.20f, legH*0.5f, swing), scale(0.24f, legH, 0.28f))), 0.14f, 0.18f, 0.24f, 0);
+        drawBox(multiply(pRoot, multiply(translate( 0.20f, legH*0.5f,-swing), scale(0.24f, legH, 0.28f))), 0.14f, 0.18f, 0.24f, 0);
+        // Torso blindado con nucleo luminoso + hombreras pesadas
+        drawBox(multiply(pRoot, multiply(translate(0.0f, torsoY, 0.0f), scale(0.68f, g_inCover ? 0.55f : 0.76f, 0.42f))), 0.18f, 0.26f, 0.36f, 1);
+        drawBox(multiply(pRoot, multiply(translate(-0.46f, torsoY + 0.16f, 0.0f), scale(0.26f, 0.30f, 0.44f))), 0.22f, 0.30f, 0.40f, 0);
+        drawBox(multiply(pRoot, multiply(translate( 0.46f, torsoY + 0.16f, 0.0f), scale(0.26f, 0.30f, 0.44f))), 0.22f, 0.30f, 0.40f, 0);
+        // Casco tactico y visor brillante
+        float headY = torsoY + (g_inCover ? 0.42f : 0.56f);
+        drawBox(multiply(pRoot, multiply(translate(0.0f, headY, 0.0f), scale(0.36f, 0.36f, 0.38f))), 0.16f, 0.22f, 0.30f, 0);
+        drawBox(multiply(pRoot, multiply(translate(0.0f, headY + 0.02f, -0.195f), scale(0.28f, 0.11f, 0.04f))), 0.15f, 0.85f, 1.0f, 4);
 
         // Rifle con retroceso fisico y SKIN LIQUIDA ANIMADA (matType=2)
         float kick = g_recoil * 0.14f;
