@@ -1,0 +1,2 @@
+rootProject.name = "TacticalShooter3D"
+include ':app'
